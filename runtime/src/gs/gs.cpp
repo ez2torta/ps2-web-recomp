@@ -577,6 +577,7 @@ void dump_target(std::uint64_t frame, int rows, const char *why) {
 void dump_texture(const State &s, std::uint64_t tex0) {
     const std::uint32_t tbp = static_cast<std::uint32_t>(tex0) & 0x3FFFu, tbw = static_cast<std::uint32_t>(tex0 >> 14) & 0x3Fu, psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
     const std::uint32_t w = std::min(1u << ((tex0 >> 26) & 15u), 1024u), h = std::min(1u << ((tex0 >> 30) & 15u), 1024u), csa = static_cast<std::uint32_t>(tex0 >> 56) & 31u;
+    const std::uint32_t cpsm = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;   /* CLUT pixel format */
     const bool eight = psm == PSMT8 || psm == PSMT8H, four = psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
     char name[96];
     const std::uint64_t dump_index = g_images++;
@@ -585,17 +586,45 @@ void dump_texture(const State &s, std::uint64_t tex0) {
     std::FILE *f = std::fopen((g_dir + "/" + name).c_str(), "wb");
     if (!f) return;
     std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+    std::vector<std::uint8_t> texalpha(static_cast<size_t>(w) * h);
+    const std::uint32_t ta0 = static_cast<std::uint32_t>(s.texa) & 0xFFu;
+    const std::uint32_t ta1 = static_cast<std::uint32_t>(s.texa >> 32) & 0xFFu;
+    const bool aem = (s.texa >> 15) & 1u;
     for (std::uint32_t y = 0; y < h; ++y)
         for (std::uint32_t x = 0; x < w; ++x) {
-            std::uint32_t c = read_pixel(psm, tbp, tbw, x, y);
-            if (eight) c = s.clut[c & 255u];
-            else if (four) c = s.clut[(csa * 16u + (c & 15u)) & 511u];
-            else if (psm == PSMCT16 || psm == PSMCT16S)
-                c = ((c & 0x1Fu) << 3) | ((c & 0x3E0u) << 6) | ((c & 0x7C00u) << 9);
+            const std::uint32_t raw = read_pixel(psm, tbp, tbw, x, y);
+            std::uint32_t c = raw, a = 0xFFu;
+            if (eight) {
+                const std::uint32_t e = s.clut[raw & 255u];
+                c = e;
+                if (cpsm != PSMCT32 && cpsm != PSMCT24) {
+                    a = (e & 0x8000u) ? ta1 : ((aem && !(e & 0x7FFFu)) ? 0u : ta0);
+                    c = ((e & 0x1Fu) << 3) | ((e & 0x3E0u) << 6) | ((e & 0x7C00u) << 9);
+                } else a = (e >> 24) & 0xFFu;
+            } else if (four) {
+                const std::uint32_t e = s.clut[(csa * 16u + (raw & 15u)) & 511u];
+                c = e;
+                if (cpsm != PSMCT32 && cpsm != PSMCT24) {
+                    a = (e & 0x8000u) ? ta1 : ((aem && !(e & 0x7FFFu)) ? 0u : ta0);
+                    c = ((e & 0x1Fu) << 3) | ((e & 0x3E0u) << 6) | ((e & 0x7C00u) << 9);
+                } else a = (e >> 24) & 0xFFu;
+            } else if (psm == PSMCT16 || psm == PSMCT16S) {
+                a = (raw & 0x8000u) ? ta1 : ((aem && !(raw & 0x7FFFu)) ? 0u : ta0);
+                c = ((raw & 0x1Fu) << 3) | ((raw & 0x3E0u) << 6) | ((raw & 0x7C00u) << 9);
+            } else if (psm == PSMCT32 || psm == PSMZ32) {
+                a = (raw >> 24) & 0xFFu;
+            } else if (psm == PSMCT24) {
+                a = (aem && !(raw & 0xFFFFFFu)) ? 0u : ta0;
+            }
             const std::uint8_t px[3] = {static_cast<std::uint8_t>(c), static_cast<std::uint8_t>(c >> 8), static_cast<std::uint8_t>(c >> 16)};
             std::fwrite(px, 1, 3, f);
+            texalpha[static_cast<size_t>(y) * w + x] = static_cast<std::uint8_t>(a);
         }
     std::fclose(f);
+    if (std::FILE *af = std::fopen((g_dir + "/" + name + ".a").c_str(), "wb")) {
+        std::fwrite(texalpha.data(), 1, texalpha.size(), af);
+        std::fclose(af);
+    }
     // Raw indexed data is meaningful here only while the software rasterizer
     // owns VRAM. Keep it opt-in: captures may contain game-derived data.
     if ((eight || four) && cpu_raster() && std::getenv("PS2_CAPTURE_RAW")) {
@@ -726,11 +755,11 @@ void prim(const State &s, int needed) {
     if (g_vertex_log && (extreme || all_vertices)) {
         for (int i = 0; i < needed; ++i) {
             const Vertex &v = s.queue[i];
-            std::fprintf(g_vertex_log, "%llu\t%llu\t%016llX\t%03llX\t%d\t%016llX\t%016llX\t%d\t%u\t%u\t%u\t%.5f\t%.5f\t%u\t%u\t%.8g\t%.8g\t%.8g\n",
+            std::fprintf(g_vertex_log, "%llu\t%llu\t%016llX\t%03llX\t%d\t%016llX\t%016llX\t%d\t%u\t%u\t%u\t%.5f\t%.5f\t%u\t%u\t%.8g\t%.8g\t%.8g\t%d\t%d\t%d\t%d\n",
                          static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(b.count - 1),
                          static_cast<unsigned long long>(x.frame), static_cast<unsigned long long>(prim & 0x7FFu), c,
                          static_cast<unsigned long long>(x.scissor), static_cast<unsigned long long>(x.xyoffset), i, v.x, v.y, v.z,
-                         pxs[i], pys[i], v.u, v.v, v.s, v.t, v.q);
+                         pxs[i], pys[i], v.u, v.v, v.s, v.t, v.q, static_cast<int>(v.r), static_cast<int>(v.g), static_cast<int>(v.b), static_cast<int>(v.a));
         }
     }
 }
