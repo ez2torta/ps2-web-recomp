@@ -652,6 +652,43 @@ void dump_texture(const State &s, std::uint64_t tex0) {
     const std::uint32_t ta0 = static_cast<std::uint32_t>(s.texa) & 0xFFu;
     const std::uint32_t ta1 = static_cast<std::uint32_t>(s.texa >> 32) & 0xFFu;
     const bool aem = (s.texa >> 15) & 1u;
+    /* Fast path for the formats the game actually streams (T8/T4 with a 32-bit CLUT): the decoded pixel is just the
+     * CLUT entry, so avoid the generic per-texel branch soup. Same result as the loop below. */
+    if (live && (cpsm == 0u || cpsm == 2u) && (psm == PSMT8 || psm == PSMT4)) {
+        /* Page-major loop: page_address() is constant inside a GS page (128x64 for T8, 128x128 for T4). */
+        const std::uint32_t pw = 128u, ph = psm == PSMT8 ? 64u : 128u;
+        const std::uint32_t per_row = std::max(1u, (tbw * 64u) / pw);
+        const std::uint32_t base = tbp * 256u;
+        for (std::uint32_t py = 0; py < h; py += ph) {
+            for (std::uint32_t px = 0; px < w; px += pw) {
+                const std::uint32_t paddr = base + ((px / pw) + (py / ph) * per_row) * 8192u;
+                const std::uint32_t my = std::min(ph, h - py), mx = std::min(pw, w - px);
+                for (std::uint32_t yy = 0; yy < my; ++yy) {
+                    const std::uint32_t *off = psm == PSMT8 ? g_off8[yy] : g_off4[yy];
+                    for (std::uint32_t xx = 0; xx < mx; ++xx) {
+                        std::uint32_t e;
+                        if (psm == PSMT8) {
+                            e = s.clut[g_memory[wrap(paddr + off[xx])]];
+                        } else {
+                            const std::uint32_t n = off[xx];
+                            const std::uint32_t by = g_memory[wrap(paddr + n / 2u)];
+                            e = s.clut[(csa * 16u + ((n & 1u) ? by >> 4 : by & 15u)) & 511u];
+                        }
+                        const size_t o = static_cast<size_t>(py + yy) * w + (px + xx);
+                        if (cpsm == 0u) {
+                            texrgba[o] = (e & 0xFF000000u) | ((e & 0xFFu) << 16) | (e & 0xFF00u) | ((e >> 16) & 0xFFu);
+                            texalpha[o] = static_cast<std::uint8_t>(e >> 24);
+                        } else {   /* CT16 CLUT */
+                            const std::uint32_t a = (e & 0x8000u) ? ta1 : ((aem && !(e & 0x7FFFu)) ? 0u : ta0);
+                            const std::uint32_t c = ((e & 0x1Fu) << 3) | ((e & 0x3E0u) << 6) | ((e & 0x7C00u) << 9);
+                            texrgba[o] = (a << 24) | ((c & 0xFFu) << 16) | (((c >> 8) & 0xFFu) << 8) | ((c >> 16) & 0xFFu);
+                            texalpha[o] = static_cast<std::uint8_t>(a);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
     for (std::uint32_t y = 0; y < h; ++y)
         for (std::uint32_t x = 0; x < w; ++x) {
             const std::uint32_t raw = read_pixel(psm, tbp, tbw, x, y);
@@ -686,6 +723,7 @@ void dump_texture(const State &s, std::uint64_t tex0) {
             }
             texalpha[static_cast<size_t>(y) * w + x] = static_cast<std::uint8_t>(a);
         }
+    }
     if (!live) std::fclose(f);
     if (live) {
         g_live_tex(g_live_user, static_cast<unsigned>(dump_index), tbp, tbw, psm, w, h, texrgba.data(), texalpha.data());
