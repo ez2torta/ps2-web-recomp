@@ -819,9 +819,31 @@ void kick(bool draw) {
     if (draw) {
         // PS2_GS_NODRAW=1: headless environments skip rasterisation (GS state and uploads are unchanged)
         static const bool no_draw = std::getenv("PS2_GS_NODRAW") != nullptr;
-        if (cpu_raster() && !no_draw) raster::draw(s, s.queue, needed);
+        // PS2_GS_DROP_OWNER=hex[,hex...]: skip rasterisation of primitives emitted by these owners (draws.tsv
+        // col 8, the caller of sceDmaSend). Their capture is kept, so a portable rasteriser can draw them on
+        // top of the engine frame (F6 hybrid, e.g. the HUD).
+        static std::uint32_t drop_owners[64];
+        static int drop_count = -1;
+        if (drop_count < 0) {
+            drop_count = 0;
+            if (const char *spec = std::getenv("PS2_GS_DROP_OWNER")) {
+                const char *p = spec;
+                while (*p && drop_count < 64) {
+                    char *end = nullptr;
+                    drop_owners[drop_count++] = static_cast<std::uint32_t>(std::strtoul(p, &end, 16));
+                    if (end == p) { --drop_count; break; }
+                    p = (*end == ',') ? end + 1 : end;
+                }
+            }
+        }
+        bool drop = false;
+        if (drop_count > 0) {
+            const std::uint32_t owner = dmac::gif_owner_saved() ? dmac::gif_owner_saved() : dmac::gif_owner_ra();
+            for (int d = 0; d < drop_count; d++) if (drop_owners[d] == owner) { drop = true; break; }
+        }
+        if (cpu_raster() && !no_draw && !drop) raster::draw(s, s.queue, needed);
 #ifdef PS2_GPU
-        if (gpu_on()) gpu::draw(s, s.queue, needed);
+        if (gpu_on() && !drop) gpu::draw(s, s.queue, needed);
 #endif
         capture::prim(s, needed);
         ++g_primitives;
