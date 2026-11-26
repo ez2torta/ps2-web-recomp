@@ -510,27 +510,58 @@ std::uint64_t g_last_frame_reg = ~0ull;
 std::uint64_t g_tex_dump_index = ~0ull;
 int g_target_rows = 0;
 
+/* --- live sink (F6 hybrid) -------------------------------------------------------------------------------
+ * A same-process harness (kofxi-env) registers these to receive, in memory, the drawing the capture would write
+ * to files (the exact draws.tsv / vertices.tsv lines), so it can rasterise it with a portable renderer while
+ * the engine runs only the game logic (PS2_GS_NODRAW=1). tex() also carries the decoded texture pixels. */
+void (*g_live_prim)(void *, const char *) = nullptr;
+void (*g_live_vertex)(void *, const char *) = nullptr;
+void (*g_live_tex)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, const unsigned *, const unsigned char *) = nullptr;
+void (*g_live_vblank)(void *) = nullptr;
+void *g_live_user = nullptr;
+bool g_live = false;
+std::map<std::uint32_t, unsigned> g_live_tex_cache;   /* (tbp<<8)|psm -> dump index already delivered */
+
+extern "C" void ps2_gs_live_hooks(void *user,
+                                  void (*prim)(void *, const char *),
+                                  void (*vertex)(void *, const char *),
+                                  void (*tex)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, const unsigned *, const unsigned char *),
+                                  void (*vblank)(void *))
+{
+    g_live_user = user;
+    g_live_prim = prim;
+    g_live_vertex = vertex;
+    g_live_tex = tex;
+    g_live_vblank = vblank;
+    g_live = true;
+    g_live_tex_cache.clear();
+}
+
 bool active() {
     static bool parsed = false;
     if (!parsed) {
         parsed = true;
         const char *spec = std::getenv("PS2_CAPTURE");
-        if (!spec) {
+        if (g_live) {
+            /* live sink: the harness wants the capture stream in memory, no files and no frame range */
+        } else if (!spec) {
             g_done = true;
             return false;
+        } else {
+            const std::string text = spec;
+            const auto first = text.find(','), second = text.find(',', first + 1);
+            if (first == std::string::npos) {
+                g_done = true;
+                return false;
+            }
+            g_from = std::strtoull(text.c_str(), nullptr, 10);
+            g_dir = text.substr(first + 1, second == std::string::npos ? std::string::npos : second - first - 1);
+            if (second != std::string::npos) g_frames = std::max<std::uint64_t>(1, std::strtoull(text.c_str() + second + 1, nullptr, 10));
+            g_every = std::getenv("PS2_CAPTURE_EVERY") != nullptr;
         }
-        const std::string text = spec;
-        const auto first = text.find(','), second = text.find(',', first + 1);
-        if (first == std::string::npos) {
-            g_done = true;
-            return false;
-        }
-        g_from = std::strtoull(text.c_str(), nullptr, 10);
-        g_dir = text.substr(first + 1, second == std::string::npos ? std::string::npos : second - first - 1);
-        if (second != std::string::npos) g_frames = std::max<std::uint64_t>(1, std::strtoull(text.c_str() + second + 1, nullptr, 10));
-        g_every = std::getenv("PS2_CAPTURE_EVERY") != nullptr;
     }
     if (g_done) return false;
+    if (g_live) return true;
     const std::uint64_t frame = frame_count();
     if (frame < g_from || frame >= g_from + g_frames) return false;
     if (!g_log) {
@@ -550,6 +581,7 @@ bool active() {
 }
 
 void dump_target(std::uint64_t frame, int rows, const char *why) {
+    if (g_live) return;   /* live sink: no image files */
     const std::uint32_t fbp = static_cast<std::uint32_t>(frame) & 0x1FFu, fbw = static_cast<std::uint32_t>(frame >> 16) & 0x3Fu, psm = static_cast<std::uint32_t>(frame >> 24) & 0x3Fu;
     if (!fbw || rows <= 0) return;
 #ifdef PS2_GPU
@@ -572,7 +604,7 @@ void dump_target(std::uint64_t frame, int rows, const char *why) {
         }
         std::fclose(f);
     }
-    std::fprintf(g_log, "image\t%s\t%s\n", name, why);
+    if (g_log) std::fprintf(g_log, "image\t%s\t%s\n", name, why);
 }
 
 void dump_texture(const State &s, std::uint64_t tex0) {
@@ -580,14 +612,24 @@ void dump_texture(const State &s, std::uint64_t tex0) {
     const std::uint32_t w = std::min(1u << ((tex0 >> 26) & 15u), 1024u), h = std::min(1u << ((tex0 >> 30) & 15u), 1024u), csa = static_cast<std::uint32_t>(tex0 >> 56) & 31u;
     const std::uint32_t cpsm = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;   /* CLUT pixel format */
     const bool eight = psm == PSMT8 || psm == PSMT8H, four = psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
+    const bool live = g_live_tex != nullptr;
     char name[96];
+    if (live) {
+        const std::uint32_t key = (tbp << 8) | psm;
+        const auto it = g_live_tex_cache.find(key);
+        if (it != g_live_tex_cache.end()) { g_tex_dump_index = it->second; return; }   /* same page, already delivered */
+    }
     const std::uint64_t dump_index = g_images++;
     g_tex_dump_index = dump_index;
     std::snprintf(name, sizeof name, "tex_%06llu_%04X_psm%02X.ppm", static_cast<unsigned long long>(dump_index), tbp, psm);
-    std::FILE *f = std::fopen((g_dir + "/" + name).c_str(), "wb");
-    if (!f) return;
-    std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+    std::FILE *f = nullptr;
+    if (!live) {
+        f = std::fopen((g_dir + "/" + name).c_str(), "wb");
+        if (!f) return;
+        std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+    }
     std::vector<std::uint8_t> texalpha(static_cast<size_t>(w) * h);
+    std::vector<std::uint32_t> texrgba(live ? static_cast<size_t>(w) * h : 0u);
     const std::uint32_t ta0 = static_cast<std::uint32_t>(s.texa) & 0xFFu;
     const std::uint32_t ta1 = static_cast<std::uint32_t>(s.texa >> 32) & 0xFFu;
     const bool aem = (s.texa >> 15) & 1u;
@@ -617,11 +659,20 @@ void dump_texture(const State &s, std::uint64_t tex0) {
             } else if (psm == PSMCT24) {
                 a = (aem && !(raw & 0xFFFFFFu)) ? 0u : ta0;
             }
-            const std::uint8_t px[3] = {static_cast<std::uint8_t>(c), static_cast<std::uint8_t>(c >> 8), static_cast<std::uint8_t>(c >> 16)};
-            std::fwrite(px, 1, 3, f);
+            if (live) {
+                texrgba[static_cast<size_t>(y) * w + x] = (a << 24) | ((c & 0xFFu) << 16) | (((c >> 8) & 0xFFu) << 8) | ((c >> 16) & 0xFFu);
+            } else {
+                const std::uint8_t px[3] = {static_cast<std::uint8_t>(c), static_cast<std::uint8_t>(c >> 8), static_cast<std::uint8_t>(c >> 16)};
+                std::fwrite(px, 1, 3, f);
+            }
             texalpha[static_cast<size_t>(y) * w + x] = static_cast<std::uint8_t>(a);
         }
-    std::fclose(f);
+    if (!live) std::fclose(f);
+    if (live) {
+        g_live_tex(g_live_user, static_cast<unsigned>(dump_index), tbp, tbw, psm, w, h, texrgba.data(), texalpha.data());
+        g_live_tex_cache[(tbp << 8) | psm] = static_cast<unsigned>(dump_index);
+        return;
+    }
     if (std::FILE *af = std::fopen((g_dir + "/" + name + ".a").c_str(), "wb")) {
         std::fwrite(texalpha.data(), 1, texalpha.size(), af);
         std::fclose(af);
@@ -647,16 +698,17 @@ void dump_texture(const State &s, std::uint64_t tex0) {
             std::fclose(clut);
         }
     }
-    std::fprintf(g_log, "texture\t%s\tdraw %llu\n", name, static_cast<unsigned long long>(g_draws));
+    if (g_log) std::fprintf(g_log, "texture\t%s\tdraw %llu\n", name, static_cast<unsigned long long>(g_draws));
 }
 
 std::uint64_t target_of(std::uint64_t frame) { return frame & 0x3F3F01FFull; }
 
 void flush() {
     Batch &b = g_batch;
+    char line[512];
     if (!b.open) return;
     b.open = false;
-    std::fprintf(g_log, "%llu\t%llu\t%llu\t%d\t%03llX\t%016llX\t%08X\t%08X\t%08X\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%.1f,%.1f-%.1f,%.1f\t%u,%u-%u,%u\t%.1f,%.1f-%.1f,%.1f\t%08llX\t%llu\n",
+    std::snprintf(line, sizeof line, "%llu\t%llu\t%llu\t%d\t%03llX\t%016llX\t%08X\t%08X\t%08X\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%.1f,%.1f-%.1f,%.1f\t%u,%u-%u,%u\t%.1f,%.1f-%.1f,%.1f\t%08llX\t%llu\n",
                  static_cast<unsigned long long>(g_draws++), static_cast<unsigned long long>(b.count), static_cast<unsigned long long>(b.first), b.ctx,
                  static_cast<unsigned long long>(b.prim & 0x7FFu), static_cast<unsigned long long>(b.frame),
                  b.opc, b.ora, b.osaved,
@@ -665,6 +717,8 @@ void flush() {
                  static_cast<unsigned long long>(b.alpha), static_cast<unsigned long long>(b.test), static_cast<unsigned long long>(b.xyoffset),
                  static_cast<unsigned long long>(b.scissor), b.x0, b.y0, b.x1, b.y1, b.raw_x0, b.raw_y0, b.raw_x1, b.raw_y1, b.u0, b.v0, b.u1, b.v1,
                  (unsigned long long)(b.rgbaq & 0xFFFFFFFFu), (unsigned long long)b.texdump);
+    if (g_log) std::fputs(line, g_log);
+    if (g_live_prim) g_live_prim(g_live_user, line);
     if (g_every) dump_target(b.frame, g_target_rows, "after draw");
 }
 
@@ -713,7 +767,7 @@ void prim(const State &s, int needed) {
         b.raw_x0 = b.raw_y0 = 0xFFFFFFFFu;
         b.raw_x1 = b.raw_y1 = 0;
         static const bool textures = std::getenv("PS2_CAPTURE_TEXTURES") != nullptr;
-        if (textures && (prim & 0x10u)) { dump_texture(s, x.tex0); b.texdump = g_tex_dump_index; }
+        if ((textures || g_live_tex) && (prim & 0x10u)) { dump_texture(s, x.tex0); b.texdump = g_tex_dump_index; }
     }
     ++b.count;
     const float ox = static_cast<float>(x.xyoffset & 0xFFFFu) / 16.0f, oy = static_cast<float>((x.xyoffset >> 32) & 0xFFFFu) / 16.0f;
@@ -754,29 +808,33 @@ void prim(const State &s, int needed) {
         g_target_rows = std::max(g_target_rows, static_cast<int>(py) + 1);
     }
     static const bool all_vertices = std::getenv("PS2_CAPTURE_ALL_VERTICES") != nullptr;
-    if (g_vertex_log && (extreme || all_vertices)) {
+    if ((g_vertex_log && (extreme || all_vertices)) || g_live_vertex) {
         for (int i = 0; i < needed; ++i) {
             const Vertex &v = s.queue[i];
-            std::fprintf(g_vertex_log, "%llu\t%llu\t%016llX\t%03llX\t%d\t%016llX\t%016llX\t%d\t%u\t%u\t%u\t%.5f\t%.5f\t%u\t%u\t%.8g\t%.8g\t%.8g\t%d\t%d\t%d\t%d\n",
-                         static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(b.count - 1),
-                         static_cast<unsigned long long>(x.frame), static_cast<unsigned long long>(prim & 0x7FFu), c,
-                         static_cast<unsigned long long>(x.scissor), static_cast<unsigned long long>(x.xyoffset), i, v.x, v.y, v.z,
-                         pxs[i], pys[i], v.u, v.v, v.s, v.t, v.q, static_cast<int>(v.r), static_cast<int>(v.g), static_cast<int>(v.b), static_cast<int>(v.a));
+            char vline[256];
+            std::snprintf(vline, sizeof vline, "%llu\t%llu\t%016llX\t%03llX\t%d\t%016llX\t%016llX\t%d\t%u\t%u\t%u\t%.5f\t%.5f\t%u\t%u\t%.8g\t%.8g\t%.8g\t%d\t%d\t%d\t%d\n",
+                          static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(b.count - 1),
+                          static_cast<unsigned long long>(x.frame), static_cast<unsigned long long>(prim & 0x7FFu), c,
+                          static_cast<unsigned long long>(x.scissor), static_cast<unsigned long long>(x.xyoffset), i, v.x, v.y, v.z,
+                          pxs[i], pys[i], v.u, v.v, v.s, v.t, v.q, static_cast<int>(v.r), static_cast<int>(v.g), static_cast<int>(v.b), static_cast<int>(v.a));
+            if (g_vertex_log) std::fputs(vline, g_vertex_log);
+            if (g_live_vertex) g_live_vertex(g_live_user, vline);
         }
     }
 }
 
 void transfer(const State &s, std::uint64_t dir) {
     if (!active()) return;
+    if (g_live_tex && (dir & 3u) == 0u) g_live_tex_cache.clear();   /* host->local: a texture page may change */
     flush();
     if (g_transfer_file) { std::fclose(g_transfer_file); g_transfer_file = nullptr; }
-    std::fprintf(g_log, "transfer\tdir %llu\tbitbltbuf %016llX\ttrxpos %016llX\ttrxreg %016llX\n", static_cast<unsigned long long>(dir & 3u),
+    if (g_log) std::fprintf(g_log, "transfer\tdir %llu\tbitbltbuf %016llX\ttrxpos %016llX\ttrxreg %016llX\n", static_cast<unsigned long long>(dir & 3u),
                  static_cast<unsigned long long>(s.bitbltbuf), static_cast<unsigned long long>(s.trxpos), static_cast<unsigned long long>(s.trxreg));
     if ((dir & 3u) == 0 && cpu_raster() && std::getenv("PS2_CAPTURE_TRANSFERS")) {
         char name[64];
         std::snprintf(name, sizeof name, "transfer_%06llu.gs-transfer", static_cast<unsigned long long>(g_transfer_number++));
         g_transfer_file = std::fopen((g_dir + "/" + name).c_str(), "wb");
-        if (g_transfer_file) std::fprintf(g_log, "transfer-data\t%s\n", name);
+        if (g_transfer_file && g_log) std::fprintf(g_log, "transfer-data\t%s\n", name);
     }
     if ((dir & 3u) == 2u && g_target != ~0ull) {
         dump_target(g_target, g_target_rows, "before a local copy");
@@ -793,10 +851,11 @@ void vblank() {
     const bool was = g_log != nullptr;
     if (active()) {
         flush();
+        if (g_live_vblank) g_live_vblank(g_live_user);
         /* optional: dump the draw buffer (not the scanned-out one) for A/B against a software rasteriser */
         if (g_last_frame_reg != ~0ull && g_target_rows > 0 && std::getenv("PS2_CAPTURE_DRAWBUFFER"))
             dump_target(g_last_frame_reg, 448, "vblank draw buffer");
-        std::fprintf(g_log, "vblank\t%llu\n", static_cast<unsigned long long>(frame_count()));
+        if (g_log) std::fprintf(g_log, "vblank\t%llu\n", static_cast<unsigned long long>(frame_count()));
     } else if (was) {
         flush();
         if (g_transfer_file) { std::fclose(g_transfer_file); g_transfer_file = nullptr; }
