@@ -521,6 +521,7 @@ void (*g_live_vblank)(void *) = nullptr;
 void *g_live_user = nullptr;
 bool g_live = false;
 std::map<std::uint32_t, std::pair<unsigned, std::uint32_t>> g_live_tex_cache;   /* (tbp<<8)|psm -> {dump index, bytes} */
+std::map<std::uint32_t, std::uint64_t> g_live_tex_hash;                          /* (tbp<<8)|psm -> content hash */
 
 extern "C" void ps2_gs_live_hooks(void *user,
                                   void (*prim)(void *, const char *),
@@ -535,6 +536,7 @@ extern "C" void ps2_gs_live_hooks(void *user,
     g_live_vblank = vblank;
     g_live = true;
     g_live_tex_cache.clear();
+    g_live_tex_hash.clear();
 }
 
 bool active() {
@@ -614,10 +616,27 @@ void dump_texture(const State &s, std::uint64_t tex0) {
     const bool eight = psm == PSMT8 || psm == PSMT8H, four = psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
     const bool live = g_live_tex != nullptr;
     char name[96];
+    std::uint32_t live_key = 0;
+    std::uint64_t live_hash = 0;
     if (live) {
-        const std::uint32_t key = (tbp << 8) | psm;
-        const auto it = g_live_tex_cache.find(key);
-        if (it != g_live_tex_cache.end()) { g_tex_dump_index = it->second.first; return; }   /* same page, already delivered */
+        /* Skip the decode when this page holds exactly the same bytes, CLUT and alpha state as last time: the game
+         * re-uploads a texture page several times per frame and often with identical content. */
+        live_key = (tbp << 8) | psm;
+        const std::uint32_t bpp = (psm == PSMT8 || psm == PSMT8H) ? 8u : (psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH) ? 4u
+                                 : (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) ? 16u : 32u;
+        const std::uint64_t span = (static_cast<std::uint64_t>(w) * h * bpp) / 8u + 8192u;
+        const std::uint32_t base = tbp * 256u;
+        std::uint64_t hv = 1469598103934665603ull;
+        for (std::uint64_t i = 0; i < span; ++i) hv = (hv ^ g_memory[(base + i) & (kMemorySize - 1u)]) * 1099511628211ull;
+        for (int i = 0; i < 512; ++i) hv = (hv ^ s.clut[i]) * 1099511628211ull;
+        hv = (hv ^ (s.texa & 0xFFFFFFFFull)) * 1099511628211ull;
+        hv = (hv ^ ((static_cast<std::uint64_t>(cpsm) << 8) | csa)) * 1099511628211ull;
+        live_hash = hv;
+        const auto it = g_live_tex_cache.find(live_key);
+        if (it != g_live_tex_cache.end() && g_live_tex_hash[live_key] == live_hash) {
+            g_tex_dump_index = it->second.first;
+            return;
+        }
     }
     const std::uint64_t dump_index = g_images++;
     g_tex_dump_index = dump_index;
@@ -674,6 +693,7 @@ void dump_texture(const State &s, std::uint64_t tex0) {
                                  : (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) ? 16u : 32u;
         const std::uint32_t bytes = static_cast<std::uint32_t>((static_cast<std::uint64_t>(w) * h * bpp) / 8u);
         g_live_tex_cache[(tbp << 8) | psm] = {static_cast<unsigned>(dump_index), bytes};
+        g_live_tex_hash[live_key] = live_hash;
         return;
     }
     if (std::FILE *af = std::fopen((g_dir + "/" + name + ".a").c_str(), "wb")) {
@@ -827,30 +847,9 @@ void prim(const State &s, int needed) {
 }
 
 void transfer(const State &s, std::uint64_t dir) {
+    (void)s; (void)dir;
     if (!active()) return;
-    if (g_live_tex && (dir & 3u) == 0u) {
-        /* Invalidate only the textures whose VRAM range overlaps this upload. The game uploads small HUD/font
-         * tiles elsewhere in VRAM every frame; clearing the whole cache forced re-dumping the big texture pages
-         * ~23x/frame. */
-        const std::uint32_t dbp = unsigned((s.bitbltbuf >> 32) & 0x3FFFu), dbw = unsigned((s.bitbltbuf >> 48) & 0x3Fu);
-        const std::uint32_t dpsm = unsigned((s.bitbltbuf >> 56) & 0x3Fu);
-        const std::uint32_t dsax = unsigned((s.trxpos >> 32) & 0x7FFu), dsay = unsigned((s.trxpos >> 48) & 0x7FFu);
-        const std::uint32_t w = unsigned(s.trxreg & 0xFFFu), h = unsigned((s.trxreg >> 32) & 0xFFFu);
-        std::uint32_t pw = 64, ph = 32;
-        switch (dpsm) {
-        case PSMT8: pw = 128; ph = 64; break;
-        case PSMT4: case PSMT4HL: case PSMT4HH: pw = 128; ph = 128; break;
-        case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: pw = 64; ph = 64; break;
-        default: break;
-        }
-        const std::uint32_t start = dbp * 256u;
-        const std::uint32_t end = (w && h) ? start + page_address(dbp, dbw, dsax + w - 1u, dsay + h - 1u, pw, ph) + 8192u : start;
-        for (auto it = g_live_tex_cache.begin(); it != g_live_tex_cache.end(); ) {
-            const std::uint32_t tb = (it->first >> 8) * 256u;
-            const std::uint32_t te = tb + it->second.second + 8192u;
-            if (tb < end && start < te) it = g_live_tex_cache.erase(it); else ++it;
-        }
-    }
+    /* Live textures are validated by content hash in dump_texture(), so uploads need no explicit invalidation. */
     flush();
     if (g_transfer_file) { std::fclose(g_transfer_file); g_transfer_file = nullptr; }
     if (g_log) std::fprintf(g_log, "transfer\tdir %llu\tbitbltbuf %016llX\ttrxpos %016llX\ttrxreg %016llX\n", static_cast<unsigned long long>(dir & 3u),
