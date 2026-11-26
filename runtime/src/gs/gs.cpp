@@ -506,6 +506,7 @@ std::uint64_t g_from = 0, g_frames = 1, g_draws = 0, g_images = 0;
 bool g_every = false, g_done = false;
 Batch g_batch;
 std::uint64_t g_target = ~0ull;
+std::uint64_t g_last_frame_reg = ~0ull;
 std::uint64_t g_tex_dump_index = ~0ull;
 int g_target_rows = 0;
 
@@ -696,6 +697,7 @@ void prim(const State &s, int needed) {
         b.ora = ora;
         b.osaved = osaved;
         b.frame = x.frame;
+        g_last_frame_reg = x.frame;
         b.zbuf = x.zbuf;
         b.tex0 = x.tex0;
         b.tex1 = x.tex1;
@@ -791,6 +793,9 @@ void vblank() {
     const bool was = g_log != nullptr;
     if (active()) {
         flush();
+        /* optional: dump the draw buffer (not the scanned-out one) for A/B against a software rasteriser */
+        if (g_last_frame_reg != ~0ull && g_target_rows > 0 && std::getenv("PS2_CAPTURE_DRAWBUFFER"))
+            dump_target(g_last_frame_reg, 448, "vblank draw buffer");
         std::fprintf(g_log, "vblank\t%llu\n", static_cast<unsigned long long>(frame_count()));
     } else if (was) {
         flush();
