@@ -941,6 +941,9 @@ void snapshot_state(std::FILE *f) {
     std::fwrite(&g_primitives, sizeof g_primitives, 1, f);
     std::fwrite(&capture::g_target, sizeof(capture::g_target), 1, f);
     std::fwrite(&capture::g_last_frame_reg, sizeof(capture::g_last_frame_reg), 1, f);
+    std::fwrite(&g_csr, sizeof g_csr, 1, f);
+    const std::uint64_t odd = g_odd_field ? 1u : 0u;
+    std::fwrite(&odd, sizeof odd, 1, f);
     std::fwrite(g_memory, 1, sizeof g_memory, f);
 }
 
