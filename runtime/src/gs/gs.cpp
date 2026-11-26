@@ -489,7 +489,7 @@ namespace capture {
 
 struct Batch {
     bool open = false;
-    std::uint64_t prim = 0, frame = 0, zbuf = 0, tex0 = 0, tex1 = 0, clamp = 0, alpha = 0, test = 0, xyoffset = 0, scissor = 0;
+    std::uint64_t prim = 0, frame = 0, zbuf = 0, tex0 = 0, tex1 = 0, clamp = 0, alpha = 0, test = 0, xyoffset = 0, scissor = 0, rgbaq = 0, texdump = ~0ull;
     std::uint32_t opc = 0, ora = 0, osaved = 0;
     int ctx = 0;
     std::uint64_t first = 0, count = 0;
@@ -506,6 +506,7 @@ std::uint64_t g_from = 0, g_frames = 1, g_draws = 0, g_images = 0;
 bool g_every = false, g_done = false;
 Batch g_batch;
 std::uint64_t g_target = ~0ull;
+std::uint64_t g_tex_dump_index = ~0ull;
 int g_target_rows = 0;
 
 bool active() {
@@ -537,7 +538,7 @@ bool active() {
             g_done = true;
             return false;
         }
-        std::fprintf(g_log, "draw\tprims\tfirst\tctx\tprim\tframe\tdma_pc\tdma_ra\tdma_saved\tzbuf\ttex0\ttex1\tclamp\talpha\ttest\txyoffset\tscissor\tbox\traw_xy\ttexels\n");
+        std::fprintf(g_log, "draw\tprims\tfirst\tctx\tprim\tframe\tdma_pc\tdma_ra\tdma_saved\tzbuf\ttex0\ttex1\tclamp\talpha\ttest\txyoffset\tscissor\tbox\traw_xy\ttexels\trgba\ttexdump\n");
         if (std::getenv("PS2_CAPTURE_VERTICES")) {
             g_vertex_log = std::fopen((g_dir + "/vertices.tsv").c_str(), "w");
             if (g_vertex_log)
@@ -578,7 +579,9 @@ void dump_texture(const State &s, std::uint64_t tex0) {
     const std::uint32_t w = std::min(1u << ((tex0 >> 26) & 15u), 1024u), h = std::min(1u << ((tex0 >> 30) & 15u), 1024u), csa = static_cast<std::uint32_t>(tex0 >> 56) & 31u;
     const bool eight = psm == PSMT8 || psm == PSMT8H, four = psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
     char name[96];
-    std::snprintf(name, sizeof name, "tex_%06llu_%04X_psm%02X.ppm", static_cast<unsigned long long>(g_images++), tbp, psm);
+    const std::uint64_t dump_index = g_images++;
+    g_tex_dump_index = dump_index;
+    std::snprintf(name, sizeof name, "tex_%06llu_%04X_psm%02X.ppm", static_cast<unsigned long long>(dump_index), tbp, psm);
     std::FILE *f = std::fopen((g_dir + "/" + name).c_str(), "wb");
     if (!f) return;
     std::fprintf(f, "P6\n%u %u\n255\n", w, h);
@@ -587,6 +590,8 @@ void dump_texture(const State &s, std::uint64_t tex0) {
             std::uint32_t c = read_pixel(psm, tbp, tbw, x, y);
             if (eight) c = s.clut[c & 255u];
             else if (four) c = s.clut[(csa * 16u + (c & 15u)) & 511u];
+            else if (psm == PSMCT16 || psm == PSMCT16S)
+                c = ((c & 0x1Fu) << 3) | ((c & 0x3E0u) << 6) | ((c & 0x7C00u) << 9);
             const std::uint8_t px[3] = {static_cast<std::uint8_t>(c), static_cast<std::uint8_t>(c >> 8), static_cast<std::uint8_t>(c >> 16)};
             std::fwrite(px, 1, 3, f);
         }
@@ -621,14 +626,15 @@ void flush() {
     Batch &b = g_batch;
     if (!b.open) return;
     b.open = false;
-    std::fprintf(g_log, "%llu\t%llu\t%llu\t%d\t%03llX\t%016llX\t%08X\t%08X\t%08X\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%.1f,%.1f-%.1f,%.1f\t%u,%u-%u,%u\t%.1f,%.1f-%.1f,%.1f\n",
+    std::fprintf(g_log, "%llu\t%llu\t%llu\t%d\t%03llX\t%016llX\t%08X\t%08X\t%08X\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%.1f,%.1f-%.1f,%.1f\t%u,%u-%u,%u\t%.1f,%.1f-%.1f,%.1f\t%08llX\t%llu\n",
                  static_cast<unsigned long long>(g_draws++), static_cast<unsigned long long>(b.count), static_cast<unsigned long long>(b.first), b.ctx,
                  static_cast<unsigned long long>(b.prim & 0x7FFu), static_cast<unsigned long long>(b.frame),
                  b.opc, b.ora, b.osaved,
                  static_cast<unsigned long long>(b.zbuf),
                  static_cast<unsigned long long>(b.tex0), static_cast<unsigned long long>(b.tex1), static_cast<unsigned long long>(b.clamp),
                  static_cast<unsigned long long>(b.alpha), static_cast<unsigned long long>(b.test), static_cast<unsigned long long>(b.xyoffset),
-                 static_cast<unsigned long long>(b.scissor), b.x0, b.y0, b.x1, b.y1, b.raw_x0, b.raw_y0, b.raw_x1, b.raw_y1, b.u0, b.v0, b.u1, b.v1);
+                 static_cast<unsigned long long>(b.scissor), b.x0, b.y0, b.x1, b.y1, b.raw_x0, b.raw_y0, b.raw_x1, b.raw_y1, b.u0, b.v0, b.u1, b.v1,
+                 (unsigned long long)(b.rgbaq & 0xFFFFFFFFu), (unsigned long long)b.texdump);
     if (g_every) dump_target(b.frame, g_target_rows, "after draw");
 }
 
@@ -650,6 +656,7 @@ void prim(const State &s, int needed) {
     switch_target(x.frame);
     if (!b.open || b.prim != (prim & 0x7FFu) || b.ctx != c || b.frame != x.frame || b.zbuf != x.zbuf || b.tex0 != x.tex0 || b.tex1 != x.tex1 ||
         b.clamp != x.clamp || b.alpha != x.alpha || b.test != x.test || b.xyoffset != x.xyoffset || b.scissor != x.scissor ||
+        b.rgbaq != s.rgbaq ||
         b.opc != opc || b.ora != ora || b.osaved != osaved) {
         flush();
         b = Batch{};
@@ -668,13 +675,14 @@ void prim(const State &s, int needed) {
         b.test = x.test;
         b.xyoffset = x.xyoffset;
         b.scissor = x.scissor;
+        b.rgbaq = s.rgbaq;
         b.first = g_primitives;
         b.x0 = b.y0 = b.u0 = b.v0 = 1e30f;
         b.x1 = b.y1 = b.u1 = b.v1 = -1e30f;
         b.raw_x0 = b.raw_y0 = 0xFFFFFFFFu;
         b.raw_x1 = b.raw_y1 = 0;
         static const bool textures = std::getenv("PS2_CAPTURE_TEXTURES") != nullptr;
-        if (textures && (prim & 0x10u)) dump_texture(s, x.tex0);
+        if (textures && (prim & 0x10u)) { dump_texture(s, x.tex0); b.texdump = g_tex_dump_index; }
     }
     ++b.count;
     const float ox = static_cast<float>(x.xyoffset & 0xFFFFu) / 16.0f, oy = static_cast<float>((x.xyoffset >> 32) & 0xFFFFu) / 16.0f;
@@ -714,7 +722,8 @@ void prim(const State &s, int needed) {
         b.v1 = std::max(b.v1, w);
         g_target_rows = std::max(g_target_rows, static_cast<int>(py) + 1);
     }
-    if (g_vertex_log && extreme) {
+    static const bool all_vertices = std::getenv("PS2_CAPTURE_ALL_VERTICES") != nullptr;
+    if (g_vertex_log && (extreme || all_vertices)) {
         for (int i = 0; i < needed; ++i) {
             const Vertex &v = s.queue[i];
             std::fprintf(g_vertex_log, "%llu\t%llu\t%016llX\t%03llX\t%d\t%016llX\t%016llX\t%d\t%u\t%u\t%u\t%.5f\t%.5f\t%u\t%u\t%.8g\t%.8g\t%.8g\n",
