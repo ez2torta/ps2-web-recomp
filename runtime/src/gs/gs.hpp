@@ -4,6 +4,7 @@
 #include "ps2/system.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <vector>
 
@@ -50,6 +51,9 @@ std::uint8_t *memory();
 void init();
 void state(ps2::state::Stream &s);
 void reset();
+/* PS2_CAPTURE_GSSTATE support: write the whole draw state (g_state + counters) so a portable GS can start
+ * from the engine's mid-run state instead of power-on zeroes. */
+void snapshot_state(std::FILE *f);
 void write(std::uint32_t reg, std::uint64_t value);
 void signal(std::uint32_t reg, std::uint64_t value);
 void note_transfer(std::uint32_t reg, std::uint64_t value);

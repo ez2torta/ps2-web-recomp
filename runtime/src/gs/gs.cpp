@@ -932,6 +932,18 @@ void vblank() {
 
 }
 
+void snapshot_state(std::FILE *f) {
+    if (!f) return;
+    const std::uint64_t ss = sizeof g_state, vs = kMemorySize;
+    std::fwrite(&ss, sizeof ss, 1, f);
+    std::fwrite(&vs, sizeof vs, 1, f);
+    std::fwrite(&g_state, sizeof g_state, 1, f);
+    std::fwrite(&g_primitives, sizeof g_primitives, 1, f);
+    std::fwrite(&capture::g_target, sizeof(capture::g_target), 1, f);
+    std::fwrite(&capture::g_last_frame_reg, sizeof(capture::g_last_frame_reg), 1, f);
+    std::fwrite(g_memory, 1, sizeof g_memory, f);
+}
+
 void kick(bool draw) {
     State &s = g_state;
     const std::uint32_t prim = static_cast<std::uint32_t>(s.prim) & 7u;

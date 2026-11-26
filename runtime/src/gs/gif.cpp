@@ -3,11 +3,15 @@
 #include "gs.hpp"
 #include "queue.hpp"
 
+#include "../dmac.hpp"
 #include "ps2/state.hpp"
+#include "ps2/system.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace ps2::gif {
@@ -162,8 +166,51 @@ struct Held {
 
 bool hold_here() { return !gs::queue::vu_active() || gs::queue::role() == gs::queue::Role::Vu; }
 
+/* PS2_CAPTURE_GIFSTREAM=file[,from[,frames]]: dump, for offline replay, every byte span handed to the GS by the
+ * GIF (the exact order out() delivers it). Each transfer is prefixed by {u32 path, u32 qwc, u64 frame}, so a
+ * portable GS front end can be fed the engine's own stream and diffed field by field against draws.tsv. */
+void dump_stream(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    static std::FILE *f = nullptr;
+    static bool opened = false;
+    static std::uint64_t from = 0, frames = 0;
+    if (!opened) {
+        opened = true;
+        if (const char *spec = std::getenv("PS2_CAPTURE_GIFSTREAM")) {
+            const std::string s = spec;
+            const auto c1 = s.find(',');
+            if (c1 == std::string::npos) {
+                f = std::fopen(s.c_str(), "wb");
+            } else {
+                from = std::strtoull(s.c_str() + c1 + 1, nullptr, 10);
+                const auto c2 = s.find(',', c1 + 1);
+                if (c2 != std::string::npos) frames = std::strtoull(s.c_str() + c2 + 1, nullptr, 10);
+                f = std::fopen(s.substr(0, c1).c_str(), "wb");
+            }
+        }
+    }
+    if (!f || !qwc) return;
+    const std::uint64_t fr = frame_count();
+    if (fr < from || (frames && fr >= from + frames)) return;
+    /* First record of the captured range: snapshot the draw state so a portable GS can start from it
+     * (mid-run) instead of power-on zeroes. */
+    static bool state_dumped = false;
+    if (!state_dumped) {
+        state_dumped = true;
+        if (const char *sp = std::getenv("PS2_CAPTURE_GSSTATE")) {
+            if (std::FILE *sf = std::fopen(sp, "wb")) { gs::snapshot_state(sf); std::fclose(sf); }
+        }
+    }
+    const std::uint32_t hdr[2] = { static_cast<std::uint32_t>(path), qwc };
+    const std::uint32_t owner[3] = { dmac::gif_owner_pc(), dmac::gif_owner_ra(), dmac::gif_owner_saved() };
+    std::fwrite(hdr, 1, sizeof hdr, f);
+    std::fwrite(&fr, 1, sizeof fr, f);
+    std::fwrite(owner, 1, sizeof owner, f);
+    std::fwrite(data, 1, static_cast<std::size_t>(qwc) * 16, f);
+}
+
 void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (!qwc) return;
+    dump_stream(path, data, qwc);
     if (!gs::queue::active()) {
         render(path, data, qwc);
         return;
