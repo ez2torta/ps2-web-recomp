@@ -891,6 +891,53 @@ std::function<void()> alarm_action(int id) {
     return [id]() { fire_alarm(id); };
 }
 
+std::vector<HostHandler> host_dmac_handlers(unsigned channel) {
+    std::vector<HostHandler> out;
+    for (const Handler &h : g_dmac_handlers)
+        if (h.cause == channel) out.push_back({h.address, h.arg, h.gp});
+    return out;
+}
+
+int host_sema_count(int id) {
+    const Semaphore *s = find_sema(id);
+    return s ? s->count : -1;
+}
+
+bool host_sema_signal(int id) {
+    Semaphore *s = find_sema(id);
+    if (!s) return false;
+    ++s->count;
+    return true;
+}
+
+bool host_sema_take(int id) {
+    Semaphore *s = find_sema(id);
+    if (!s || s->count <= 0) return false;
+    --s->count;
+    return true;
+}
+
+int host_sema_create(int init, int max, std::uint32_t attr, std::uint32_t option) {
+    Semaphore s;
+    s.count = s.init = init;
+    s.max = max;
+    s.attr = attr;
+    s.option = option;
+    const int id = lowest_free(g_semas, 256, 0);
+    if (id < 0) return -1;
+    g_semas[id] = s;
+    index_semas();
+    return id;
+}
+
+bool host_sema_refer(int id, int &count, int &max, int &init, int &waiters, std::uint32_t &attr, std::uint32_t &option) {
+    const Semaphore *s = find_sema(id);
+    if (!s) return false;
+    count = s->count; max = s->max; init = s->init; waiters = static_cast<int>(s->waiters.size());
+    attr = s->attr; option = s->option;
+    return true;
+}
+
 void state(ps2::state::Stream &s) {
     s.tag("eekern");
     if (s.saving() && (g_in_handler || !g_guest_calls.empty())) throw std::runtime_error("the EE is inside an interrupt handler");

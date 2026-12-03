@@ -260,7 +260,12 @@ void command(std::uint32_t src, std::uint32_t size) {
     default: {
         auto it = g_cmd_handlers.find(h->cid);
         if (it == g_cmd_handlers.end()) {
-            std::fprintf(stderr, "[sif] command 0x%08X has no handler (from ee buffer 0x%08X)\n", h->cid, src);
+            // Once per command: KOF XI sends 0x80000004 every few frames and nothing on the IOP registers it.
+            static std::map<std::uint32_t, bool> told;
+            if (!told[h->cid] || g_options.trace_iop_hle) {
+                told[h->cid] = true;
+                std::fprintf(stderr, "[sif] command 0x%08X has no handler (from ee buffer 0x%08X); not reported again\n", h->cid, src);
+            }
             break;
         }
         std::memcpy(iop::ram_ptr(kCmdBuffer), packet, std::min<std::uint32_t>(size, 0x400u));
