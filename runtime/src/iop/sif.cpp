@@ -741,6 +741,8 @@ void reset() {
     g_fileio_result = 0;
 }
 
+std::uint32_t get_ee_recv() { return g_ee_recv; }
+
 std::uint32_t get_reg(std::uint32_t reg) {
     switch (reg) {
     case 1: return g_mainaddr;
